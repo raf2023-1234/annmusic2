@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>北天戰記之星夢誓約 — 第一關 Demo</title>
+<style>
+  :root{
+    --line:#8ea0ff; --lane:#2a356e; --bg:#0e1329; --note:#f2c84b;
+    --perfect:#6aff9b; --good:#5ec3ff; --miss:#ff6b6b;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:var(--bg);color:#f7f7fa;
+    font-family:-apple-system,BlinkMacSystemFont,"Microsoft JhengHei","Noto Sans TC",sans-serif}
+  #stage{position:fixed; inset:0; display:flex; align-items:center; justify-content:center; overflow:hidden;
+         background:#0e1329 center/cover no-repeat;}
+  canvas{display:block; width:min(480px,92vw); height:min(800px,92vh);
+         background:rgba(10,14,32,.62); border-radius:18px; border:1px solid #2a356e; backdrop-filter: blur(1px);}
+  .hud{position:absolute; top:10px; left:50%; transform:translateX(-50%);
+       display:flex; gap:14px; font-weight:700; text-shadow:0 2px 0 #0008; font-size:clamp(14px,2.6vw,18px);}
+  .centerHint{position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none;}
+  .centerHint span{background:#101633d0; border:1px solid #7c89e3; padding:10px 14px; border-radius:12px; font-weight:700;}
+  #startCover{position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:rgba(0,0,0,.35);}
+  #startBtn{padding:14px 22px; font-size:22px; border:none; border-radius:12px; color:#122; background:#f2c84b;
+            box-shadow:0 6px 0 #d2a93c; cursor:pointer;}
+  #startBtn:active{transform:translateY(2px); box-shadow:0 4px 0 #d2a93c;}
+  .topRight{position:absolute; top:10px; right:10px; display:flex; gap:8px}
+  .ui{padding:8px 12px; border-radius:10px; background:#1b2150; color:#e8e8ff; border:1px solid #6b78cc; font-size:14px}
+</style>
+</head>
+<body>
+  <div id="stage" aria-label="第一關場景背景">
+    <div class="hud">
+      <div>分數 <small id="score">0</small></div>
+      <div>Combo <small id="combo">0</small></div>
+      <div>Perfect <small id="perfect">0</small></div>
+      <div>Good <small id="good">0</small></div>
+      <div>Miss <small id="miss">0</small></div>
+    </div>
+
+    <div class="topRight">
+      <button class="ui" id="muteBtn" title="靜音">🔊</button>
+      <button class="ui" id="reloadBtn" title="重整">↻ 重整</button>
+    </div>
+
+    <div class="centerHint"><span id="hint">提示：點擊「開始遊戲」或按空白鍵</span></div>
+    <canvas id="cv" width="480" height="800" aria-label="節奏遊戲畫布"></canvas>
+
+    <div id="startCover"><button id="startBtn">開始遊戲</button></div>
+
+    <!-- 音樂與命中音效 -->
+    <audio id="bgm" src="./bgm.mp3" preload="auto" playsinline></audio>
+    <audio id="hitSound" src="./collision.mp3" preload="auto" playsinline></audio>
+  </div>
+
+<script>
+/* ========= 裝置偵測 & 背景切換 ========= */
+const isMobile = (/android|iphone|ipad|ipod|mobile|silk|kindle|playbook|bb10/i.test(navigator.userAgent))
+                 || window.matchMedia('(pointer:coarse)').matches;
+const stage = document.getElementById('stage');
+stage.style.backgroundImage = `url('./${isMobile ? 'bg1.png' : 'bg2.png'}')`;
+
+/* ========= 基本參數 ========= */
+const BPM = 140;
+const SONG_OFFSET = 1.20;     // 視 mp3 微調
+const NOTE_APPROACH = 1.60;   // 音符從生成到達判定線時間(秒)
+const PERFECT = 0.07, GOOD = 0.14, MISS = 0.18;
+
+// 產生簡譜：四分拍為主、偶爾插入八分拍
+function makeChart(totalBeats=120){
+  const beat = 60 / BPM; let t=0; const arr=[];
+  for(let i=0;i<totalBeats;i++){
+    arr.push(t);
+    if(i%8===4){ arr.push(t + beat/2); }
+    t += beat;
+  }
+  return arr.map(v => v + SONG_OFFSET);
+}
+
+/* ========= DOM ========= */
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const bgm = document.getElementById('bgm');
+const hitSound = document.getElementById('hitSound');
+const cover = document.getElementById('startCover');
+const startBtn = document.getElementById('startBtn');
+const hint = document.getElementById('hint');
+document.getElementById('reloadBtn').onclick = ()=> location.reload();
+document.getElementById('muteBtn').onclick = (e)=>{
+  bgm.muted = !bgm.muted;
+  e.currentTarget.textContent = bgm.muted ? '🔈' : '🔊';
+};
+
+const hud = {
+  score: document.getElementById('score'),
+  combo: document.getElementById('combo'),
+  p: document.getElementById('perfect'),
+  g: document.getElementById('good'),
+  m: document.getElementById('miss'),
+};
+
+/* ========= 狀態 ========= */
+const laneX = cv.width/2, lineY = cv.height-140;
+const chart = makeChart(120).map(t=>({time:t, judged:false, y:0}));
+let score=0, combo=0, maxCombo=0, pc=0, gc=0, mc=0, over=false;
+
+/* ========= 開始遊戲（確保音樂播放） ========= */
+startBtn.addEventListener('click', startGame);
+window.addEventListener('keydown', (e)=>{ if(e.code==='Space' && cover.style.display!=='none'){ startGame(); } });
+
+async function startGame(){
+  // 重置
+  score=combo=maxCombo=pc=gc=mc=0; over=false;
+  chart.forEach(n=>n.judged=false);
+  updateHUD();
+  cover.style.display='none';
+  hint.textContent = '載入音樂中…';
+
+  try {
+    bgm.currentTime = 0;
+    await bgm.play(); // 使用者手勢已觸發 → 允許播放
+    hint.textContent = '點擊／空白鍵 在判定線命中';
+    requestAnimationFrame(loop);
+  } catch (err) {
+    console.warn('audio play blocked:', err);
+    hint.textContent = '請再點一次「開始遊戲」以啟動音樂';
+    cover.style.display='flex';
+  }
+}
+
+/* ========= 主迴圈 ========= */
+function tSong(){ return bgm.currentTime; }
+
+function loop(){
+  draw();
+
+  const done = (tSong()>(bgm.duration||120)-0.2) || chart.every(n=>n.judged);
+  if(done){
+    if(!over){ over=true; setTimeout(()=>alert(resultText()), 200); }
+    return;
+  }
+  requestAnimationFrame(loop);
+}
+
+/* ========= 繪圖 ========= */
+function draw(){
+  ctx.clearRect(0,0,cv.width,cv.height);
+  const grd = ctx.createLinearGradient(0,0,0,cv.height);
+  grd.addColorStop(0,'rgba(11,18,48,.55)'); grd.addColorStop(1,'rgba(11,15,34,.65)');
+  ctx.fillStyle = grd; ctx.fillRect(0,0,cv.width,cv.height);
+
+  // 軌
+  ctx.strokeStyle = '#2a356e'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(laneX, 60); ctx.lineTo(laneX, lineY+80); ctx.stroke();
+
+  // 判定線
+  ctx.strokeStyle = '#8ea0ff'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(laneX-120,lineY); ctx.lineTo(laneX+120,lineY); ctx.stroke();
+
+  // 音符
+  const t = tSong();
+  for(const n of chart){
+    if(n.judged) continue;
+    const dt = n.time - t;
+    if(dt < -MISS-0.2){ judge('miss'); n.judged=true; continue; }
+    const y = lineY - (1 - Math.min(1, Math.max(0, (NOTE_APPROACH - dt)/NOTE_APPROACH))) * (lineY-70);
+    n.y = y;
+    if(y < 60 || y > lineY+50) continue;
+
+    ctx.fillStyle = '#f2c84b'; // 黃色原點
+    ctx.beginPath(); ctx.arc(laneX, y, 16, 0, Math.PI*2); ctx.fill();
+  }
+
+  // 標題與提示
+  ctx.fillStyle = '#c7c9ff';
+  ctx.font = '700 18px system-ui,"Microsoft JhengHei"';
+  ctx.fillText('關卡一 · Dreaming Melody', 16, 30);
+  ctx.fillStyle = '#7d86d9';
+  ctx.font = '600 14px system-ui,"Microsoft JhengHei"';
+  ctx.fillText('點擊／空白鍵 在判定線命中', 16, lineY+56);
+}
+
+/* ========= 打擊與判定 ========= */
+cv.addEventListener('pointerdown', hit);
+window.addEventListener('keydown', (e)=>{ if(e.code==='Space'){ e.preventDefault(); hit(); }});
+
+function hit(){
+  if(over) return;
+  const t = tSong();
+
+  // 找最近的一顆
+  let bestIdx=-1, best=99;
+  for(let i=0;i<chart.length;i++){
+    const n = chart[i]; if(n.judged) continue;
+    const d = Math.abs(n.time - t);
+    if(d<best){best=d; bestIdx=i;}
+    if(n.time - t > MISS) break;
+  }
+  if(bestIdx<0) return;
+
+  const n = chart[bestIdx];
+  const diff = Math.abs(n.time - t);
+
+  if(diff<=PERFECT){ judge('perfect'); n.judged=true; flash('#6aff9b'); playHitSound(); }
+  else if(diff<=GOOD){ judge('good'); n.judged=true; flash('#5ec3ff'); playHitSound(); }
+  else if(diff<=MISS){ judge('miss'); n.judged=true; flash('#ff6b6b'); }
+
+  updateHUD();
+}
+
+// 命中音效
+function playHitSound(){
+  try{
+    hitSound.currentTime = 0;
+    hitSound.play().catch(()=>{});
+  }catch(e){}
+}
+
+function judge(type){
+  if(type==='perfect'){ score+=1000; combo++; pc++; }
+  else if(type==='good'){ score+=500; combo++; gc++; }
+  else { combo=0; mc++; }
+  if(combo>maxCombo) maxCombo=combo;
+}
+
+function flash(color){
+  ctx.save(); ctx.globalAlpha=.5; ctx.fillStyle=color;
+  ctx.fillRect(laneX-110, lineY-6, 220, 12); ctx.restore();
+}
+
+function updateHUD(){
+  hud.score.textContent = score;
+  hud.combo.textContent = combo;
+  hud.p.textContent = pc;
+  hud.g.textContent = gc;
+  hud.m.textContent = mc;
+}
+
+/* ========= 結果 ========= */
+function resultText(){
+  const grade = (mc===0 && score>chart.length*800) ? 'SS' :
+                (score>chart.length*700) ? 'S' :
+                (score>chart.length*560) ? 'A' :
+                (score>chart.length*420) ? 'B' : 'C';
+  return `成績
+分數：${score}
+最大連段：${maxCombo}
+Perfect：${pc}  Good：${gc}  Miss：${mc}
+評級：${grade}`;
+}
+
+/* ========= 等比縮放 ========= */
+function fitCanvas(){
+  const maxW = 480, maxH = 800;
+  const wr = window.innerWidth / maxW;
+  const hr = window.innerHeight / maxH;
+  const r = Math.min(wr, hr) * 0.92;
+  cv.style.width  = (maxW*r) + 'px';
+  cv.style.height = (maxH*r) + 'px';
+}
+window.addEventListener('resize', fitCanvas);
+fitCanvas();
+</script>
+</body>
+</html>
